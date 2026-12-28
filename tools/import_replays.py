@@ -254,6 +254,9 @@ def parse_de(path):
             civ_id=p.civilization_id, ids={"unit": {}, "research": {}}, build_cmds=[],
             # 手元の資源(木・食料・金・石の合計)。ゲームが同期のために録画に書いている値(約6〜14秒ごと)
             stock=[(r.timestamp.total_seconds(), r.total_resources) for r in (p.timeseries or [])],
+            # AI の働き(ai_fields)用: 作るよう指示したユニット、時代進化・救援要請の発言、今ある物の数(同期の記録)
+            ai_units=[], ai_advance={}, ai_reach={}, ai_help=[],
+            objects=[(r.timestamp.total_seconds(), r.total_objects) for r in (p.timeseries or [])],
         )
     for i, team in enumerate(m.teams):
         for p in team:
@@ -266,6 +269,11 @@ def parse_de(path):
         P = ps[pl.number]
         t = round(a.timestamp.total_seconds())
         pay = a.payload or {}
+        if not P["raw_name"] and a.type.name in ("MAKE", "DE_QUEUE", "QUEUE") and pay.get("unit"):
+            P["ai_units"].append((t, pay["unit"], pay.get("amount") or 1))
+            gate = AGE_GATED_UNIT.get(pay["unit"]) if a.type.name == "MAKE" else None
+            if gate and pay["unit"] not in AGE_GATED_EXCEPT.get(P["civ"], ()):
+                P["age_evidence"].setdefault(gate, []).append(t)
         if a.type.name != "AI_ORDER":
             P["actions"] += 1
             P["acts"].append((t, ACTION_CATEGORY.get(a.type.name, OTHER_CATEGORY)))
@@ -323,6 +331,19 @@ def parse_de(path):
         gated = (AGE_GATED_BUILD if kind == "BUILD" else AGE_GATED_TECH if kind == "RESEARCH" else AGE_GATED_UNIT).get(name) if name else None
         if gated and name not in AGE_GATED_EXCEPT.get(P["civ"], ()):
             P["age_evidence"].setdefault(gated, []).append(t)
+    for c in m.chat:
+        t = c.timestamp.total_seconds()
+        reached = IMPERIAL_MESSAGE.search(c.message or "")
+        if reached and int(reached.group(1)) in ps:
+            ps[int(reached.group(1))]["ai_reach"].setdefault("imperial", round(t))
+        P = ps.get(c.player.number) if c.player else None
+        if P is None or P["raw_name"]:
+            continue
+        adv = ADVANCE_MESSAGE.search(c.message or "")
+        if adv:
+            P["ai_advance"][adv.group(1).lower()] = t  # 言い直したときは最後のもの
+        if "我が町が敵に攻められている" in (c.message or ""):
+            P["ai_help"].append(round(t))
     for P in ps.values():
         finish_clicks(P)
     info = dict(edition="DE", duration=round(m.duration.total_seconds()), map=m.map.name, size=m.map.dimension,
@@ -463,6 +484,77 @@ def checkpoints(P, end):
         c["tc"] = sum(1 for f in tc_first if f <= lim)
         out[str(cp)] = c
     return out
+
+
+AI_CHECKPOINT = 5  # AI の途中経過を出す間隔(分)。人間と違い、試合の終わりまで出す
+AI_HELP_GAP = 60  # この秒数以内に続けて出た救援要請は1回とみなす(同じ文が味方の人数分だけ記録されるため)
+# 「帝王の時代に到達した」とゲームが全員に知らせる文(ゲームの表記は「帝国の時代」)。人間の到達時刻(待ち行列の再現)とも1〜2秒の差で合う
+IMPERIAL_MESSAGE = re.compile(r"<player_id,(\d+),.*(帝国の時代|帝王の時代|Imperial Age)")
+ADVANCE_MESSAGE = re.compile(r"I am advancing to the (Feudal|Castle|Imperial) Age")
+
+
+def ai_fields(P, ps, size, end):
+    """AI の働き(DE のみ)。AI の生産は人間と違い MAKE(1体ずつ)と DE_QUEUE の両方で残る。時代進化の研究は残らないので発言から取る。
+
+    ages: 時代に到達した時刻。「I am advancing to the 〜 Age.」(研究を始めたとき)+ 研究時間。帝王の時代はゲームの通知があればそれを使う
+    by:   発言がなく、その時代でしかできない行動の最初の時刻で代用した時代(実際の到達はそれより早い)
+    at:   5分ごとの累計。v=町の人, m=軍, tr=荷馬車(どれも作るよう指示した数)と o=その時点にある物の数(ユニットと建物。壊れた・死んだ分は減る)
+    ua:   時代ごとに作るよう指示した軍
+    help: 味方に救援を求めた時刻
+    rd:   相手の人間がこの AI の陣地へ出した移動・指示の数 {始まりの分(10分ごと): {名前: 数}}
+    """
+    if P["raw_name"] or not P["ai_units"]:
+        return {}
+    ages, by = {}, []
+    for age in ("feudal", "castle", "imperial"):
+        t = P["ai_reach"].get(age)
+        if t is None and age in P["ai_advance"]:
+            t = round(P["ai_advance"][age] + age_research_sec(P, age))
+        if t is None and P["age_evidence"].get(age):
+            t = min(P["age_evidence"][age])
+            by.append(age)
+        if t is not None and t <= end:
+            ages[age] = t
+    at = {}
+    for cp in range(AI_CHECKPOINT, int(end // 60) + 1, AI_CHECKPOINT):
+        lim = cp * 60
+        c = dict(v=0, m=0, tr=0)
+        for t, u, n in P["ai_units"]:
+            if t <= lim:
+                k = "v" if u == "Villager" else "tr" if u == "Trade Cart" else "m" if u not in NON_MILITARY else None
+                if k:
+                    c[k] += n
+        seen = [o for t, o in P["objects"] if t <= lim]
+        if seen:
+            c["o"] = seen[-1]
+        at[str(cp)] = c
+    ua = {}
+    for t, u, n in P["ai_units"]:
+        if u in NON_MILITARY:
+            continue
+        age = next((g for g in ("imperial", "castle", "feudal") if g in ages and t >= ages[g]), "dark")
+        ua.setdefault(age, Counter())[u] += n
+    helps = []
+    for t in sorted(P["ai_help"]):
+        if not helps or t - helps[-1] > AI_HELP_GAP:
+            helps.append(t)
+    raids = {}
+    spots = [(Q, Q["pos"]) for Q in ps.values() if Q["pos"]]
+    for Q in ps.values():
+        if not Q["raw_name"] or Q["team"] == P["team"] or not P["pos"] or not size:
+            continue
+        for t, x, y in Q["targets"]:
+            if t > end:
+                continue
+            near, d = min(((S, math.dist((x, y), pos)) for S, pos in spots), key=lambda z: z[1])
+            if near is P and d <= size * TARGET_RADIUS:
+                raids.setdefault(str(int(t // 600) * 10), Counter())[Q["name"]] += 1
+    return {"ai": dict(
+        ages=ages, by=[g for g in by if g in ages], at=at,
+        ua={g: dict(c.most_common()) for g, c in ua.items()}, help=helps,
+        rd={k: dict(raids[k].most_common()) for k in sorted(raids, key=int)},
+        end=round(end),
+    )}
 
 
 def per_minute(P, end):
@@ -1274,6 +1366,7 @@ def to_record(path, info, ps, winner_source):
                 role=P["role"],
                 at=checkpoints(P, min(duration, P["resign"]) if P["resign"] is not None else duration),
                 pm=per_minute(P, min(duration, P["resign"]) if P["resign"] is not None else duration),
+                **(ai_fields(P, ps, info.get("size"), min(duration, P["resign"]) if P["resign"] is not None else duration) if info["edition"] == "DE" else {}),
                 **({"tg": tg} if P["raw_name"] and (tg := target_fields(P, ps, info.get("size"), min(duration, P["resign"]) if P["resign"] is not None else duration)) else {}),
             )
             for P in ordered
