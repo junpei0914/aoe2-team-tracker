@@ -557,6 +557,26 @@ def ai_fields(P, ps, size, end):
     )}
 
 
+def late_fields(P, end):
+    """振り返りの表用(DE の人間のみ)。at は勝敗との関係を調べる集計に使っていて60分までなので、それ以降は別の項目にする。
+
+    al: 65分以降、試合の終わりまでの5分ごとの町の人(v)・軍(m)の累計(数え方は at と同じ)
+    ob: 5分ごとの、その時点にある物の数(同期の記録の total_objects。ユニットと建物の合計で、死んだ・壊れた分は減る)
+    """
+    if not P["raw_name"] or not P.get("events") or not P.get("objects"):
+        return {}
+    al, ob = {}, {}
+    for cp in range(5, int(end // 60) + 1, 5):
+        lim = cp * 60
+        seen = [o for t, o in P["objects"] if t <= lim]
+        if seen:
+            ob[str(cp)] = seen[-1]
+        if cp > CHECKPOINTS[-1]:
+            units = [(name, n) for t, kind, name, n in P["events"] if kind == "unit" and t <= lim]
+            al[str(cp)] = dict(v=sum(n for u, n in units if u == "Villager"), m=sum(n for u, n in units if u not in NON_MILITARY))
+    return {**({"al": al} if al else {}), "ob": ob}
+
+
 def per_minute(P, end):
     """グラフ用: 0分から1分ごと(PER_MINUTE_END 分まで、試合が終わるまで)の町の人(v)・軍(m)の累計。HD は空"""
     if not P.get("events"):
@@ -1367,6 +1387,7 @@ def to_record(path, info, ps, winner_source):
                 at=checkpoints(P, min(duration, P["resign"]) if P["resign"] is not None else duration),
                 pm=per_minute(P, min(duration, P["resign"]) if P["resign"] is not None else duration),
                 **(ai_fields(P, ps, info.get("size"), min(duration, P["resign"]) if P["resign"] is not None else duration) if info["edition"] == "DE" else {}),
+                **(late_fields(P, min(duration, P["resign"]) if P["resign"] is not None else duration) if info["edition"] == "DE" else {}),
                 **({"tg": tg} if P["raw_name"] and (tg := target_fields(P, ps, info.get("size"), min(duration, P["resign"]) if P["resign"] is not None else duration)) else {}),
             )
             for P in ordered
